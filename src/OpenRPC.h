@@ -27,10 +27,10 @@ struct RpcJob {
     OpenRpc::Request request;
     DoneEvent event;
     volatile LONG references, done;
-    DWORD token, finished;
+    DWORD token, started, finished;
     bool failed;
     char result[OpenRpc::MaxResult];
-    RpcJob() : references(1), done(0), token(0), finished(0), failed(false) { result[0] = 0; }
+    RpcJob() : references(1), done(0), token(0), started(0), finished(0), failed(false) { result[0] = 0; }
 };
 struct JobPlatform {
     static long Increment(volatile long* p) { return InterlockedIncrement(p); }
@@ -234,7 +234,7 @@ HRESULT hrJRPC(char* command, LPSTR response, DWORD responseBytes, void* context
         }
     }
     if (!ExecutableTarget(r.target)) return ResponseError(response, capacity, "Call address is invalid or not executable");
-    if (!Jobs.Publish(&job)) return ResponseError(response, capacity, "Pending request table is full");
+    if (!Jobs.Publish(&job, GetTickCount())) return ResponseError(response, capacity, "Pending request table is full");
     AddReference(&job);
     HANDLE thread = 0; DWORD threadId = 0;
     if (r.system) {
@@ -246,7 +246,9 @@ HRESULT hrJRPC(char* command, LPSTR response, DWORD responseBytes, void* context
         Jobs.Cancel(job.token);
         return ResponseError(response, capacity, "RPC thread creation failed");
     }
-    SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL); CloseHandle(thread);
+    SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+    // JRPC2 does this too, in case the thread was started suspended.
+    ResumeThread(thread); CloseHandle(thread);
     // Most calls finish at once. Answering now saves the client a second request.
     job.event.Wait(10);
     return PollJob(job.token, response, capacity);
