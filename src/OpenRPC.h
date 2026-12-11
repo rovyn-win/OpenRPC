@@ -25,12 +25,12 @@ void DbgPrint(const char* format, ...) {
 }
 struct RpcJob {
     OpenRpc::Request request;
+    DoneEvent event;
     volatile LONG references, done;
     DWORD token, finished;
-    size_t owner;
     bool failed;
     char result[OpenRpc::MaxResult];
-    RpcJob() : references(1), done(0), token(0), finished(0), owner(0), failed(false) { result[0] = 0; }
+    RpcJob() : references(1), done(0), token(0), finished(0), failed(false) { result[0] = 0; }
 };
 struct JobPlatform {
     static long Increment(volatile long* p) { return InterlockedIncrement(p); }
@@ -67,7 +67,7 @@ HRESULT CopyResponse(LPSTR response, size_t capacity, const char* text, bool fai
     return failed ? 0x2DA : S_FALSE;
 }
 void ReapRequests() {
-    Jobs.Reap(GetTickCount(), 30000);
+    Jobs.Reap(GetTickCount(), 600000);
 }
 
 void __declspec(naked) LoadToFPR(...) { __asm blr }
@@ -116,6 +116,7 @@ DWORD WINAPI JRPCCaller(LPVOID context) {
     RpcJob* job = (RpcJob*)context;
     InvokeProtected(job);
     Jobs.Complete(job, GetTickCount());
+    job->event.Set();
     ReleaseJob(job);
     return 0;
 }
@@ -158,8 +159,9 @@ void RunCustom(RpcJob& job) {
         HalSendSMCMessage(packet, 0); text.Append("S_OK"); break;
     }
     case 15: {
+        if (r.params[0] > 3) break;
         DWORD address = ResolveFunction("launch.xex", 1); LaunchData data;
-        BYTE value = 0; unsigned offsets[4] = {2,2,6,8};
+        BYTE value = 0; unsigned offsets[4] = {2,4,6,8}; // JRPC2 gives the CPU's for the GPU
         if (!address || !SafeCopy(&data, address, sizeof(data)) ||
             !OpenRpc::Range((DWORD)data.temperatures, 9) || !SafeCopy(&value, (DWORD)data.temperatures + offsets[unsigned(r.params[0])], 1)) JobError(job, "Temperature service is unavailable");
         else text.Format("%X", unsigned(value));
@@ -172,7 +174,8 @@ void RunCustom(RpcJob& job) {
         text.Append(kind < 6 ? names[kind] : "Unknown"); break;
     }
     case 18: {
-        if (!OpenRpc::Range(r.target, 4, 4) || !MemoryRange(r.target, 4, true)) { JobError(job, "Memory writer address is invalid or not writable"); return; }
+        // JRPC2 says ok to an address that is not there, and forgets it.
+        if (!MemoryRange(r.target, 4)) { text.Append("ok"); break; }
         StateGuard guard;
         MemorySetter setting;
         setting.address = r.target; setting.value = DWORD(r.params[0]); setting.conditional = r.params[1] != 0;
@@ -185,28 +188,38 @@ void RunCustom(RpcJob& job) {
     if (!text.Good()) JobError(job, "Result exceeds internal response limit");
 }
 
+HRESULT PollJob(DWORD token, LPSTR response, size_t capacity) {
+    bool completed = false;
+    RpcJob* job = Jobs.Poll(token, completed);
+    JobReference hold(job);
+    if (!job) return ResponseError(response, capacity, "Unknown or expired request token");
+    if (completed) return CopyResponse(response, capacity, job->result, job->failed);
+    OpenRpc::Text out(response, capacity); out.Format("buf_addr=%08X", token);
+    return out.Good() ? S_FALSE : E_FAIL;
+}
 HRESULT hrJRPC(char* command, LPSTR response, DWORD responseBytes, void* context) {
     if (!context || !response || !responseBytes || responseBytes > 0x100000) return E_FAIL;
     size_t capacity = size_t(responseBytes), length = 0;
     if (!OpenRpc::BoundedLength(command, OpenRpc::MaxRequest, length)) return ResponseError(response, capacity, "Request is missing or too large");
     if (!strpbrk(command, " \t")) return HrConsoleFeaturesStub(command, response, responseBytes, context);
     if (!InterlockedCompareExchange(&Ready, 0, 0) || InterlockedCompareExchange(&Stopping, 0, 0)) return ResponseError(response, capacity, "Plugin is not accepting requests");
-    OpenRpc::Fields fields;
+    OpenRpc::Fields fields; OpenRpc::U32 number = 0;
     if (!OpenRpc::ParseFields(OpenRpc::Span(command, length), fields)) return ResponseError(response, capacity, "Malformed request fields");
     if (fields.Find("buf_addr")) {
-        OpenRpc::U32 token = 0;
-        if (!OpenRpc::FieldNumber(fields, "buf_addr", token, true)) return ResponseError(response, capacity, "Invalid request token");
-        bool completed = false;
-        RpcJob* job = Jobs.Poll(token, size_t(context), completed);
-        JobReference hold(job);
-        if (!job) return ResponseError(response, capacity, "Unknown or expired request token");
-        if (completed) return CopyResponse(response, capacity, job->result, job->failed);
-        OpenRpc::Text out(response, capacity); out.Format("buf_addr=%08X", token);
-        return out.Good() ? S_FALSE : E_FAIL;
+        if (!OpenRpc::FieldNumber(fields, "buf_addr", number, true)) return ResponseError(response, capacity, "Invalid request token");
+        return PollJob(number, response, capacity);
     }
     JobReference hold(CreateJob());
-    if (!hold.value) return ResponseError(response, capacity, "RPC request limit reached or allocation failed");
+    if (!hold.value) return ResponseError(response, capacity, "Out of memory");
     RpcJob& job = *hold.value; const char* error = 0;
+    if (OpenRpc::FieldNumber(fields, "ver", number, true)) {
+        if (number != 2) {
+            OpenRpc::Text out(response, capacity); out.Format("error=Version mismatch, expected 2 but got %d", number);
+            return out.Good() ? 0x2DA : E_FAIL;
+        }
+        if (!OpenRpc::FieldNumber(fields, "type", number, true)) return 0x82DA0017;
+        if (number > 18) { *response = 0; return S_FALSE; }
+    }
     if (!OpenRpc::Parse(fields, job.request, error)) return ResponseError(response, capacity, error ? error : "Malformed payload");
     OpenRpc::Request& r = job.request;
     bool nativeCall = r.type <= 8 || (r.type == 9 && r.returnCount != 0);
@@ -215,10 +228,13 @@ HRESULT hrJRPC(char* command, LPSTR response, DWORD responseBytes, void* context
     }
     if (r.module[0]) {
         r.target = ResolveFunction(r.module, r.ordinal);
-        if (!r.target) return ResponseError(response, capacity, "Could not resolve function address");
+        if (!r.target) {
+            OpenRpc::Text out(response, capacity); out.Format("error=Could not resolve function address, params = %s, %d", r.module, r.ordinal);
+            return out.Good() ? 0x2DA : E_FAIL;
+        }
     }
     if (!ExecutableTarget(r.target)) return ResponseError(response, capacity, "Call address is invalid or not executable");
-    if (!Jobs.Publish(&job, size_t(context))) return ResponseError(response, capacity, "Pending request table is full");
+    if (!Jobs.Publish(&job)) return ResponseError(response, capacity, "Pending request table is full");
     AddReference(&job);
     HANDLE thread = 0; DWORD threadId = 0;
     if (r.system) {
@@ -231,8 +247,9 @@ HRESULT hrJRPC(char* command, LPSTR response, DWORD responseBytes, void* context
         return ResponseError(response, capacity, "RPC thread creation failed");
     }
     SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL); CloseHandle(thread);
-    OpenRpc::Text out(response, capacity); out.Format("buf_addr=%08X", job.token);
-    return out.Good() ? S_FALSE : E_FAIL;
+    // Most calls finish at once. Answering now saves the client a second request.
+    job.event.Wait(10);
+    return PollJob(job.token, response, capacity);
 }
 HRESULT HrGetFile(char* command, LPSTR response, DWORD bytes, void* context) {
     size_t length = 0;
@@ -262,14 +279,14 @@ int GetXbdmDllType() {
     if (layout.file && !PrepareHook(installer.hooks[1], layout.file, (DWORD*)HrGetFileStub, (DWORD)HrGetFile, base, size)) return 0;
     return OpenRpc::InstallPair(installer,layout.file != 0) ? kind : 0;
 }
-struct AtomicMemory {
-    void CompareExchange(DWORD address, DWORD value, DWORD expected) { InterlockedCompareExchange((volatile LONG*)address,LONG(value),LONG(expected)); }
-    void Exchange(DWORD address, DWORD value) { InterlockedExchange((volatile LONG*)address,LONG(value)); }
-};
 void ApplyMemorySetting(const MemorySetter& setting) {
-    if (!OpenRpc::Range(setting.address, 4, 4) || !MemoryRange(setting.address, 4, true)) return;
+    if (!MemoryRange(setting.address, 4)) return;
     __try {
-        AtomicMemory memory; OpenRpc::WriteSetting(setting,memory);
+        volatile DWORD* target = (volatile DWORD*)setting.address; DWORD current = *target;
+        if (current != setting.value && (!setting.conditional || current == setting.expected)) {
+            *target = setting.value;
+            FlushCode((DWORD*)(setting.address & ~3U), setting.address & 3 ? 8 : 4);
+        }
     } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
 #endif

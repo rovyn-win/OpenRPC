@@ -22,7 +22,7 @@ void ReadConfiguration() {
     data[read] = 0;
     OpenRpc::Span section, input(data, read);
     if (OpenRpc::ConfigSection(input, "Plugins", section)) {
-        for (unsigned i = 1; i <= 32; ++i) {
+        for (unsigned i = 1;; ++i) {
             char key[20], path[MAX_PATH];
             _snprintf(key, sizeof(key), "plugin%u", i);
             if (!OpenRpc::ConfigString(section, key, path, sizeof(path))) break;
@@ -40,7 +40,12 @@ DWORD WINAPI XBDMPatch(LPVOID) {
     ApplyNotificationWorkaround();
     ReadConfiguration();
     for (unsigned i = 0; i < 6 && !ResolveFunction("xbdm.xex", 1); ++i) Sleep(612);
-    if (!GetXbdmDllType()) { DbgPrint("Current xbdm.xex is unavailable or unsupported"); return 0; }
+    if (!GetXbdmDllType()) {
+        const char* message = ResolveFunction("xbdm.xex", 1) ? "Current xbdm.xex is unsupported" : "xbdm.xex not loaded!";
+        DbgPrint("%s", message); Popup(message, (XNOTIFYQUEUEUI_TYPE)34);
+        return 0;
+    }
+    DbgPrint("Hooks setup");
     InterlockedExchange(&Ready, 1);
     while (!InterlockedCompareExchange(&Stopping, 0, 0)) {
         ReapRequests();

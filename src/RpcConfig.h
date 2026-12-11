@@ -26,26 +26,32 @@ public:
         }
         return false;
     }
+    // Moves to the next quote. Anything else is ignored, as in JRPC2.
+    bool Next() {
+        while (Skip()) { if (text.data[pos] == '"') return true; ++pos; }
+        return false;
+    }
     bool Quoted(Span& out) {
         if (!Skip() || text.data[pos] != '"') return false;
         size_t start = ++pos;
         while (pos < text.size) {
             if (text.data[pos] == '"') { out = Span(text.data + start, pos++ - start); return true; }
-            if (text.data[pos] == '\\' && pos + 1 < text.size && text.data[pos+1] == '"') pos += 2;
-            else ++pos;
+            if (text.data[pos] == '\r' || text.data[pos] == '\n') break;
+            ++pos;
         }
-        valid = false; return false;
+        return false;
     }
 };
 inline bool ConfigSection(Span file, const char* name, Span& out) {
     ConfigCursor c(file);
-    while (c.Skip()) {
+    while (c.Next()) {
         Span key;
-        if (!c.Quoted(key) || !c.Skip() || file.data[c.pos++] != '{') return false;
-        size_t start = c.pos; unsigned depth = 1;
+        if (!c.Quoted(key)) continue;
+        if (!c.Skip() || file.data[c.pos] != '{') continue;
+        size_t start = ++c.pos; unsigned depth = 1;
         while (depth && c.Skip()) {
             char ch = file.data[c.pos];
-            if (ch == '"') { Span ignored; if (!c.Quoted(ignored)) return false; }
+            if (ch == '"') { Span ignored; c.Quoted(ignored); }
             else {
                 ++c.pos;
                 if (ch == '{' && ++depth > 8) return false;
@@ -59,10 +65,13 @@ inline bool ConfigSection(Span file, const char* name, Span& out) {
 }
 inline bool ConfigValue(Span section, const char* name, Span& out) {
     ConfigCursor c(section);
-    while (c.Skip()) {
+    while (c.Next()) {
         Span key, value;
-        if (!c.Quoted(key) || !c.Skip() || section.data[c.pos++] != '=' || !c.Skip()) return false;
-        if (section.data[c.pos] == '"') { if (!c.Quoted(value)) return false; }
+        if (!c.Quoted(key)) continue;
+        if (!c.Skip() || section.data[c.pos] != '=') continue;
+        ++c.pos;
+        if (!c.Skip()) return false;
+        if (section.data[c.pos] == '"') { if (!c.Quoted(value)) continue; }
         else {
             size_t start = c.pos;
             while (c.pos < section.size && section.data[c.pos] != '\r' && section.data[c.pos] != '\n' && section.data[c.pos] != '}' &&
@@ -84,9 +93,10 @@ inline bool ConfigString(Span section, const char* name, char* out, size_t capac
 inline bool ConfigBool(Span section, const char* name, bool& out) {
     Span value;
     if (!ConfigValue(section, name, value)) return false;
-    if (Equal(value, "true") || Equal(value, "1")) { out = true; return true; }
-    if (Equal(value, "false") || Equal(value, "0")) { out = false; return true; }
-    return false;
+    // JRPC2 looks for the word true and takes anything else as false.
+    out = Equal(value, "1");
+    for (size_t i = 0; i + 4 <= value.size; ++i) if (Equal(Span(value.data + i, 4), "true")) out = true;
+    return true;
 }
 }
 #endif

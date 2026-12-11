@@ -4,34 +4,30 @@
 #include <new>
 namespace OpenRpc {
 template<class T, class Platform, unsigned Capacity = MaxPending> class JobStore {
-    volatile long live_;
     PendingTable<T, Capacity> pending_;
     struct Guard {
         Guard() { Platform::Lock(); }
         ~Guard() { Platform::Unlock(); }
     };
 public:
-    JobStore() : live_(0) {}
-    T* Create() {
-        if (Platform::Increment(&live_) > long(Capacity)) { Platform::Decrement(&live_); return 0; }
-        T* p = new(std::nothrow) T;
-        if (!p) Platform::Decrement(&live_);
-        return p;
-    }
+    JobStore() {}
+    T* Create() { return new(std::nothrow) T; }
     void Add(T* p) { Platform::Increment(&p->references); }
     void Release(T* p) {
-        if (p && Platform::Decrement(&p->references) == 0) { delete p; Platform::Decrement(&live_); }
+        if (p && Platform::Decrement(&p->references) == 0) delete p;
     }
-    U32 Publish(T* p, size_t owner) {
+    U32 Publish(T* p) {
         Guard guard;
         U32 token = pending_.Insert(p);
-        if (token) { p->owner = owner; p->token = token; Add(p); }
+        if (!token) { Evict(); token = pending_.Insert(p); }
+        if (token) { p->token = token; Add(p); }
         return token;
     }
-    T* Poll(U32 token, size_t owner, bool& completed) {
+    // Any connection may collect a result, as in JRPC2.
+    T* Poll(U32 token, bool& completed) {
         Guard guard;
         T* p = pending_.Find(token); completed = false;
-        if (!p || p->owner != owner) return 0;
+        if (!p) return 0;
         completed = Platform::Read(&p->done) != 0;
         if (completed) pending_.Remove(token);
         else Add(p);
@@ -50,8 +46,20 @@ public:
             if (p && Platform::Read(&p->done) && U32(now - p->finished) >= ttl) Release(pending_.Remove(pending_.TokenAt(i)));
         }
     }
-    long Live() { return Platform::Read(&live_); }
 private:
+    // Makes room by dropping the oldest result nobody collected. Failing that,
+    // the oldest call: it was most likely cut off when its title ended, and
+    // frees itself if it does return.
+    void Evict() {
+        U32 oldest = 0; bool done = false;
+        for (unsigned i = 0; i < Capacity; ++i) {
+            T* p = pending_.At(i); U32 token = pending_.TokenAt(i);
+            if (!p) continue;
+            bool finished = Platform::Read(&p->done) != 0;
+            if (!oldest || finished > done || (finished == done && token < oldest)) { oldest = token; done = finished; }
+        }
+        if (oldest) Release(pending_.Remove(oldest));
+    }
     JobStore(const JobStore&);
     JobStore& operator=(const JobStore&);
 };

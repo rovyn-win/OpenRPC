@@ -16,8 +16,8 @@ typedef unsigned __int64 U64;
 typedef unsigned long long U64;
 #endif
 typedef unsigned int U32;
-enum { MaxArgs = 37, MaxRequest = 65536, MaxArgumentBytes = 8192,
-       MaxOwnedBytes = 32768, MaxResult = 4096, MaxPending = 32, MaxConfig = 65536 };
+enum { MaxArgs = 37, MaxRequest = 65536, MaxArgumentBytes = 65536,
+       MaxOwnedBytes = 262144, MaxResult = 4096, MaxPending = 128, MaxConfig = 65536 };
 
 struct Span {
     const char* data;
@@ -64,36 +64,37 @@ inline bool Unsigned(Span s, U64 maximum, U64& value, unsigned base = 0) {
     }
     return true;
 }
-inline bool Integer(Span s, unsigned bits, U64& value) {
-    bool negative = s.size && s.data[0] == '-';
-    if (negative) { ++s.data; --s.size; if (s.size && s.data[0] == '+') return false; }
-    U64 maximum = bits == 32 ? U64(0xffffffffU) : ~U64(0);
-    if (negative) maximum = bits == 32 ? U64(0x80000000U) : U64(1) << 63;
-    if (!Unsigned(s, maximum, value)) return false;
+// Numbers are read the way JRPC2 reads them, with sscanf: as many characters as
+// make sense, 0 if there are none, and large values wrap.
+inline U64 Integer(Span s, unsigned bits) {
+    size_t i = 0;
+    while (i < s.size && (s.data[i] == ' ' || s.data[i] == '\t')) ++i;
+    bool negative = i < s.size && s.data[i] == '-';
+    if (i < s.size && (s.data[i] == '-' || s.data[i] == '+')) ++i;
+    unsigned base = 10;
+    if (i < s.size && s.data[i] == '0') {
+        base = 8;
+        if (i + 1 < s.size && Lower(s.data[i+1]) == 'x') { base = 16; i += 2; }
+    }
+    U64 value = 0;
+    for (; i < s.size; ++i) {
+        int digit = Hex(s.data[i]);
+        if (digit < 0 || unsigned(digit) >= base) break;
+        value = value * base + digit;
+    }
     if (negative) value = U64(0) - value;
     if (bits == 32) {
         value &= 0xffffffffU;
         if (value & 0x80000000U) value |= U64(0xffffffffU) << 32;
     }
-    return true;
+    return value;
 }
-inline bool FloatValue(Span s, float& value) {
-    if (!s.data || !s.size || s.size >= 96) return false;
-    char text[96];
-    memcpy(text, s.data, s.size); text[s.size] = 0;
-    bool digit = false;
-    for (size_t i = 0; i < s.size; ++i) {
-        char c = text[i];
-        if (c >= '0' && c <= '9') digit = true;
-        else if (c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E') return false;
-    }
-    if (!digit) return false;
-    errno = 0;
-    char* end = 0;
-    double parsed = strtod(text, &end);
-    if (end != text + s.size || errno == ERANGE || parsed != parsed || parsed > FLT_MAX || parsed < -FLT_MAX) return false;
-    value = float(parsed);
-    return true;
+inline float FloatValue(Span s) {
+    char text[96]; size_t n = s.size < sizeof(text) ? s.size : sizeof(text) - 1;
+    // A PC set to a language such as German sends 1,5 for 1.5.
+    for (size_t i = 0; i < n; ++i) text[i] = s.data[i] == ',' ? '.' : s.data[i];
+    text[n] = 0;
+    return float(strtod(text, 0));
 }
 
 struct Allocator {
@@ -207,35 +208,38 @@ inline bool ParsePayload(Span payload, Request& r, const char*& error) {
         !Unsigned(parts[1], 0xffffffffU, target, 16) || !Unsigned(parts[3], MaxArgs, count, 10)) {
         error = "Invalid argument count or payload"; return false;
     }
-    unsigned expected = 4 + unsigned(count) * 2;
-    if (n == expected + 1 && !parts[n-1].size) --n;
-    if (n != expected) { error = "Invalid argument count or payload"; return false; }
-    r.target = U32(target); r.count = unsigned(count); size_t owned = 0;
-    for (unsigned i = 0; i < r.count; ++i) {
-        Span descriptor = parts[4 + i*2], value = parts[5 + i*2];
-        if (!descriptor.size) { error = "Missing argument type"; return false; }
-        unsigned kind = unsigned(descriptor.data[0] - '0'); r.args[i].type = kind;
-        if (kind == 2 || kind == 7) {
-            U64 bytes = 0;
-            if (descriptor.size < 3 || descriptor.data[1] != '/' ||
-                !Unsigned(Span(descriptor.data + 2, descriptor.size - 2), MaxArgumentBytes, bytes, 10) ||
-                value.size % 2 || value.size / 2 != bytes || owned + size_t(bytes) + 1 > MaxOwnedBytes) {
-                error = "Invalid array length"; return false;
-            }
-            for (size_t k = 0; k < value.size; ++k) if (Hex(value.data[k]) < 0) { error = "Invalid hexadecimal payload"; return false; }
-            unsigned char* buffer = (unsigned char*)r.allocator.allocate(r.allocator.context, size_t(bytes) + 1);
+    // Like JRPC2, go by the arguments that are there, not by the count.
+    if (n > 4 && !parts[n-1].size && payload.data[payload.size-1] == '\\') --n;
+    r.target = U32(target); size_t owned = 0;
+    unsigned missing = 4 + unsigned(count) * 2 > n ? 4 + unsigned(count) * 2 - n : 0;
+    for (unsigned k = 4; k < n; ++r.count) {
+        if (r.count == MaxArgs) { error = "Too many arguments"; return false; }
+        unsigned i = r.count; Span descriptor = parts[k++], value;
+        unsigned kind = descriptor.size ? unsigned(descriptor.data[0] - '0') : 0;
+        bool array = kind == 2 || kind == 7;
+        // Some clients send a bool as 1/1 with no separate value.
+        if (missing && !array && descriptor.size > 2 && descriptor.data[1] == '/') {
+            value = Span(descriptor.data + 2, descriptor.size - 2); --missing;
+        } else if (k < n) value = parts[k++];
+        r.args[i].type = kind;
+        if (array) {
+            size_t bytes = value.size / 2;
+            U64 stated = descriptor.size > 2 ? Integer(Span(descriptor.data + 2, descriptor.size - 2), 64) : 0;
+            if (stated > bytes) bytes = stated > MaxArgumentBytes ? size_t(MaxArgumentBytes) + 1 : size_t(stated);
+            if (value.size % 2 || bytes > MaxArgumentBytes || owned + bytes + 1 > MaxOwnedBytes) { error = "Invalid array length"; return false; }
+            for (size_t c = 0; c < value.size; ++c) if (Hex(value.data[c]) < 0) { error = "Invalid hexadecimal payload"; return false; }
+            unsigned char* buffer = (unsigned char*)r.allocator.allocate(r.allocator.context, bytes + 1);
             if (!buffer) { error = "Out of memory"; return false; }
-            r.args[i].bytes = buffer; r.args[i].length = size_t(bytes); owned += size_t(bytes) + 1;
-            for (size_t k = 0; k < size_t(bytes); ++k) buffer[k] = (unsigned char)((Hex(value.data[k*2]) << 4) | Hex(value.data[k*2+1]));
-            buffer[size_t(bytes)] = 0; r.params[i] = U64((size_t)buffer);
-        } else if (descriptor.size != 1) { error = "Invalid argument descriptor"; return false; }
-        else if (kind == 1 || kind == 4 || kind == 8) {
-            if (!Integer(value, kind == 8 ? 64 : 32, r.params[i])) { error = "Invalid integer argument"; return false; }
-            if (kind == 4 && r.params[i] > 255) { error = "Invalid byte argument"; return false; }
+            memset(buffer, 0, bytes + 1);
+            r.args[i].bytes = buffer; r.args[i].length = bytes; owned += bytes + 1;
+            for (size_t c = 0; c < value.size / 2; ++c) buffer[c] = (unsigned char)((Hex(value.data[c*2]) << 4) | Hex(value.data[c*2+1]));
+            r.params[i] = U64((size_t)buffer);
+        } else if (kind == 1 || kind == 4 || kind == 8) {
+            r.params[i] = Integer(value, kind == 8 ? 64 : 32);
         } else if (kind == 3) {
-            float f = 0;
-            if (!FloatValue(value, f)) { error = "Invalid floating point argument"; return false; }
-            double promoted = f;
+            float f = FloatValue(value); double promoted = f;
+            // The calling convention numbers these registers by float argument.
+            // JRPC2 goes by position, so a float after an integer is lost there.
             if (r.floatCount < 13) {
                 r.fpr[r.floatCount] = promoted;
                 memcpy(&r.params[i], &promoted, sizeof(promoted));
@@ -243,7 +247,7 @@ inline bool ParsePayload(Span payload, Request& r, const char*& error) {
                 U32 bits = 0; memcpy(&bits, &f, sizeof(f)); r.params[i] = bits;
             }
             ++r.floatCount;
-        } else { error = "Unsupported argument type"; return false; }
+        }
     }
     return true;
 }
@@ -253,7 +257,7 @@ inline bool Parse(const Fields& fields, Request& r, const char*& error) {
     else if (version != 2) error = "Version mismatch, expected 2";
     else if (!FieldNumber(fields, "type", r.type, true) || r.type > 18) error = "Invalid command type";
     else if (!FieldNumber(fields, "as", r.returnCount, false) || r.returnCount > MaxResult / 8) error = "Invalid result array length";
-    else if (!FieldNumber(fields, "ord", r.ordinal, fields.Find("module") != 0)) error = "Invalid module ordinal";
+    else if (!FieldNumber(fields, "ord", r.ordinal, fields.Find("module") != 0)) error = "Module param was found but the ordinal was not";
     const Field* module = fields.Find("module");
     if (!error && module) {
         if (!module->hasValue || !module->value.size || module->value.size >= sizeof(r.module)) error = "Invalid module name";
@@ -288,6 +292,7 @@ public:
         if (n < 0 || size_t(n) >= capacity_ - used_) { data_[used_] = 0; ok_ = false; return false; }
         used_ += size_t(n); return true;
     }
+    void Drop(size_t n) { if (n <= used_) { used_ -= n; data_[used_] = 0; } }
     bool Good() const { return ok_; }
     size_t Size() const { return used_; }
 };
@@ -302,25 +307,15 @@ inline bool RegisterSetting(MemorySetting* entries, unsigned& count, const Memor
     if (index >= 40) return false;
     entries[index] = value; if (index == count) ++count; return true;
 }
-template<class Memory> void WriteSetting(const MemorySetting& value, Memory& memory) {
-    if (value.conditional) memory.CompareExchange(value.address, value.value, value.expected);
-    else memory.Exchange(value.address, value.value);
-}
-inline bool IntegerArg(const Request& r, unsigned i) {
-    return i < r.count && (r.args[i].type == 1 || r.args[i].type == 4 || r.args[i].type == 8);
-}
-inline bool StringArg(const Request& r, unsigned i) {
-    return i < r.count && r.args[i].bytes && (r.args[i].type == 2 || r.args[i].type == 7) &&
-        memchr(r.args[i].bytes, 0, r.args[i].length) == 0;
+// Arguments that are not there are 0, as in JRPC2.
+inline bool StringArg(const Request& r, unsigned i, size_t capacity) {
+    return i < r.count && r.args[i].bytes && strlen((const char*)r.args[i].bytes) < capacity;
 }
 inline bool CustomArguments(const Request& r) {
     switch (r.type) {
-    case 9: return StringArg(r,0) && r.args[0].length < 260 && IntegerArg(r,1);
-    case 12: return StringArg(r,0) && r.args[0].length < 512 && IntegerArg(r,1);
-    case 14: for (unsigned i = 0; i < 4; ++i) if (!IntegerArg(r,i)) return false; return true;
-    case 15: return IntegerArg(r,0) && r.params[0] <= 3;
-    case 18: for (unsigned i = 0; i < 5; ++i) if (!IntegerArg(r,i)) return false; return true;
-    default: return r.type >= 10 && r.type <= 17;
+    case 9: return StringArg(r,0,260);
+    case 12: return StringArg(r,0,512);
+    default: return r.type >= 10 && r.type <= 18;
     }
 }
 
@@ -347,12 +342,16 @@ inline bool ArrayElement(Text& text, unsigned type, U64 bits, char separator) {
     }
 }
 template<class Memory> bool StringResult(Text& text, U32 address, Memory& memory) {
+    char last = 0;
     for (unsigned i = 0; i < MaxResult; ++i) {
         U64 bits = 0;
         if (!Range(address,size_t(i)+1) || !memory.Read(address+i,1,bits)) return false;
         char ch = char(bits);
+        // A line break ends the reply, so a client can never see past one.
+        if (ch == '\n' && i && last == '\r') { text.Drop(1); return text.Good(); }
         if (!ch) return text.Good();
-        if (ch == '\r' || ch == '\n' || !text.Append(&ch,1)) return false;
+        if (!text.Append(&ch,1)) return false;
+        last = ch;
     }
     return false;
 }
@@ -374,6 +373,13 @@ inline void Jump(U32* words, U32 target) {
 typedef bool (*ResolveSave)(void*, U32, U32&);
 inline bool Trampoline(const U32* original, U32 address, U32 stub, U32* out, ResolveSave resolve, void* context) {
     if (!Range(address, 20, 4) || !Range(stub, 32, 4)) return false;
+    // Another plugin hooked this first: jump where it does, so both keep working.
+    unsigned reg = (original[0] >> 21) & 31, add = original[1] >> 26;
+    if ((original[0] >> 16) == (0x3C00U | reg << 5) && (add == 14 || add == 24) && ((original[1] >> 16) & 0x3ff) == (reg << 5 | reg) &&
+        reg && original[2] == (0x7C0903A6 | reg << 21) && original[3] == 0x4E800420) {
+        for (unsigned i = 0; i < 8; ++i) out[i] = i < 4 ? original[i] : 0x60000000;
+        return true;
+    }
     bool nops = true;
     for (unsigned i = 0; i < 4; ++i) if (original[i] != 0x60000000) nops = false;
     if (!nops && original[0] != 0x7D8802A6) return false;

@@ -4,7 +4,7 @@ An open source implementation of JRPC2 for Xbox 360, with optimizations and buff
 
 Based on JRPC2 by [Xx jAmes t xX (XeAssert)](https://github.com/XeAssert/XDRPC)
 
-Load `OpenRPC.xex` through DashLaunch after a compatible XBDM plugin, in the slot used by `JRPC2.xex`. JRPC2 calls and `Hdd:\JRPC.ini` are mostly supported.
+Load `OpenRPC.xex` through DashLaunch after a compatible XBDM plugin, in the slot used by `JRPC2.xex`. Every JRPC2 command and `Hdd:\JRPC.ini` work the same, so tools made for JRPC2 need no changes.
 
 
 Original OpenRPC contributions are licensed under [MIT](LICENSE).

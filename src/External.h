@@ -7,8 +7,17 @@ extern "C" {
     void __stdcall HalSendSMCMessage(void*, void*);
     int MmGetPhysicalAddress(void*);
     HRESULT XeKeysGetVersions(DWORD, DWORD, __int64, __int64, __int64);
+    LONG KeSetEvent(void*, LONG, BOOL);
+    LONG KeWaitForSingleObject(void*, DWORD, DWORD, BOOL, LARGE_INTEGER*);
 }
-bool MemoryRange(DWORD address, size_t size, bool write = false) {
+// A kernel event in our own memory. Unlike a handle, every process can use it.
+struct DoneEvent {
+    BYTE type, absolute, process, inserted; LONG signalled; LIST_ENTRY waiters;
+    DoneEvent() : type(0), absolute(0), process(0), inserted(0), signalled(0) { waiters.Flink = waiters.Blink = &waiters; }
+    void Set() { KeSetEvent(this, 1, FALSE); }
+    void Wait(unsigned ms) { LARGE_INTEGER t; t.QuadPart = -10000LL * ms; KeWaitForSingleObject(this, 3, 1, FALSE, &t); }
+};
+bool MemoryRange(DWORD address, size_t size) {
     if (!OpenRpc::Range(address, size)) return false;
     if (!size) return true;
     DWORD last = address + DWORD(size - 1), page = address;
@@ -16,7 +25,6 @@ bool MemoryRange(DWORD address, size_t size, bool write = false) {
         if (!MmIsAddressValid((PVOID)page)) return false;
         DWORD protection = XQueryMemoryProtect((PVOID)page);
         if (!protection || (protection & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-        if (write && !(protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
         if ((page >> 12) == (last >> 12)) break;
         page = (page & ~0xfffU) + 0x1000;
     }
